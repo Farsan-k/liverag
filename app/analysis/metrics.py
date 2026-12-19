@@ -41,6 +41,8 @@ METRIC_ALIASES: Final[dict[str, tuple[str, ...]]] = {
         "cost of revenues",
         "cost of sales",
         "cost of goods sold",
+        "cost of goods and services sold",
+        "costofgoodsandservicessold",
         "cogs",
     ),
     "Earnings Per Share": (
@@ -54,17 +56,57 @@ METRIC_ALIASES: Final[dict[str, tuple[str, ...]]] = {
         "cash flow from operating activities",
         "net cash provided by operating activities",
     ),
+    "Investing Cash Flow": (
+        "investing cash flow",
+        "cash flow from investing activities",
+        "net cash provided by used in investing activities",
+        "netcashprovidedbyusedininvestingactivities",
+    ),
+    "Financing Cash Flow": (
+        "financing cash flow",
+        "cash flow from financing activities",
+        "net cash provided by used in financing activities",
+        "netcashprovidedbyusedinfinancingactivities",
+    ),
     "Capital Expenditure": (
         "capital expenditure",
         "capital expenditures",
         "capital expenditure purchases",
         "capex",
     ),
+    "Free Cash Flow": (
+        "free cash flow",
+        "fcf",
+    ),
     "Total Assets": (
         "total assets",
+        "assets",
+    ),
+    "Current Assets": (
+        "current assets",
+        "total current assets",
+        "assetscurrent",
+    ),
+    "Non-current Assets": (
+        "non-current assets",
+        "noncurrent assets",
+        "total non-current assets",
+        "assetsnoncurrent",
     ),
     "Total Liabilities": (
         "total liabilities",
+        "liabilities",
+    ),
+    "Current Liabilities": (
+        "current liabilities",
+        "total current liabilities",
+        "liabilitiescurrent",
+    ),
+    "Non-current Liabilities": (
+        "non-current liabilities",
+        "noncurrent liabilities",
+        "total non-current liabilities",
+        "liabilitiesnoncurrent",
     ),
     "Total Equity": (
         "total equity",
@@ -72,6 +114,37 @@ METRIC_ALIASES: Final[dict[str, tuple[str, ...]]] = {
         "total stockholders equity",
         "shareholders equity",
         "stockholders equity",
+        "stockholdersequity",
+    ),
+    "Working Capital": (
+        "working capital",
+        "net working capital",
+    ),
+    "Inventory": (
+        "inventory",
+        "inventories",
+        "inventorynet",
+    ),
+    "Accounts Receivable": (
+        "accounts receivable",
+        "accountsreceivablenetcurrent",
+    ),
+    "Long-Term Debt": (
+        "long-term debt",
+        "long term debt",
+        "longtermdebtnoncurrent",
+        "term debt (non-current)",
+    ),
+    "Short-Term Debt": (
+        "short-term debt",
+        "short term debt",
+        "longtermdebtcurrent",
+        "shorttermborrowings",
+        "term debt (current)",
+    ),
+    "Total Debt": (
+        "total debt",
+        "debt",
     ),
     "Cash and Cash Equivalents": (
         "cash and cash equivalents",
@@ -82,6 +155,39 @@ METRIC_ALIASES: Final[dict[str, tuple[str, ...]]] = {
         "research and development expenses",
         "research and development",
         "r&d expenses",
+    ),
+    "Gross Profit Margin": (
+        "gross profit margin",
+        "gross margin",
+    ),
+    "Operating Profit Margin": (
+        "operating profit margin",
+        "operating margin",
+    ),
+    "Net Profit Margin": (
+        "net profit margin",
+        "net margin",
+        "profit margin",
+    ),
+    "Current Ratio": (
+        "current ratio",
+    ),
+    "Quick Ratio": (
+        "quick ratio",
+        "acid test ratio",
+    ),
+    "Debt to Equity Ratio": (
+        "debt to equity ratio",
+        "debt-to-equity ratio",
+        "debt to equity",
+    ),
+    "Return on Assets": (
+        "return on assets",
+        "roa",
+    ),
+    "Return on Equity": (
+        "return on equity",
+        "roe",
     ),
 }
 
@@ -103,20 +209,32 @@ XBRL_METRIC_ALIASES: Final[dict[str, str]] = {
     "OperatingIncomeLoss": "Operating Income",
     "OperatingExpenses": "Operating Expenses",
     "CostOfRevenue": "Cost of Revenue",
+    "CostOfGoodsAndServicesSold": "Cost of Revenue",
 
     # Earnings per share
-    "EarningsPerShareBasic": "Earnings Per Share",
-    "EarningsPerShareDiluted": "Earnings Per Share",
+    "EarningsPerShareBasic": "Basic Earnings Per Share",
+    "EarningsPerShareDiluted": "Diluted Earnings Per Share",
 
     # Cash flow
     "NetCashProvidedByUsedInOperatingActivities": "Operating Cash Flow",
+    "NetCashProvidedByUsedInInvestingActivities": "Investing Cash Flow",
+    "NetCashProvidedByUsedInFinancingActivities": "Financing Cash Flow",
     "PaymentsToAcquirePropertyPlantAndEquipment": "Capital Expenditure",
 
     # Balance sheet
     "Assets": "Total Assets",
+    "AssetsCurrent": "Current Assets",
+    "AssetsNoncurrent": "Non-current Assets",
     "Liabilities": "Total Liabilities",
+    "LiabilitiesCurrent": "Current Liabilities",
+    "LiabilitiesNoncurrent": "Non-current Liabilities",
     "StockholdersEquity": "Total Equity",
     "CashAndCashEquivalentsAtCarryingValue": "Cash and Cash Equivalents",
+    "InventoryNet": "Inventory",
+    "AccountsReceivableNetCurrent": "Accounts Receivable",
+    "LongTermDebtNoncurrent": "Long-Term Debt",
+    "LongTermDebtCurrent": "Short-Term Debt",
+    "ShortTermBorrowings": "Short-Term Debt",
 
     # Research and development
     "ResearchAndDevelopmentExpense": "Research and Development Expenses",
@@ -189,3 +307,25 @@ def get_metric_label(label: str) -> str:
         return normalized
 
     return label.strip()
+
+
+def get_metric_query_variants(label: str) -> list[str]:
+    """
+    Return all known database metric names (canonical, aliases, and XBRL
+    concept names) that map to the given metric label.
+    """
+    canonical = get_metric_label(label)
+    variants: list[str] = [canonical]
+
+    if label.strip() and label.strip() not in variants:
+        variants.append(label.strip())
+
+    for alias in METRIC_ALIASES.get(canonical, ()):
+        if alias not in variants:
+            variants.append(alias)
+
+    for xbrl_name, target_canonical in XBRL_METRIC_ALIASES.items():
+        if target_canonical == canonical and xbrl_name not in variants:
+            variants.append(xbrl_name)
+
+    return variants

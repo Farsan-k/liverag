@@ -12,6 +12,7 @@ def main():
         print(f"Chunk ID: {chunk['id']}")
         print(f"Document ID: {chunk['document_id']}")
         print(f"Chunk Index: {chunk['chunk_index']}")
+        print(f"Page Number: {chunk['page_number']}")
         print(f"Text: {chunk['text'][:150]}")
         print(f"Content Hash: {chunk['content_hash']}")
 

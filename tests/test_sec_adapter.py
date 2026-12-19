@@ -279,3 +279,116 @@ def test_classifies_apple_q3_fiscal_periods(
     )
 
     assert result == expected
+
+
+
+def test_extract_deduplicates_same_fact_with_different_fact_ids(
+    sec_data,
+    monkeypatch,
+):
+    base_fact = {
+        "name": "Revenue",
+        "context_ref": "FY2025",
+        "unit_ref": "USD",
+        "scale": "6",
+        "sign": None,
+        "decimals": "-6",
+        "format": None,
+        "fact_id": "fact-001",
+        "raw_value": "100",
+        "context": {
+            "period_type": "duration",
+            "start_date": "2024-09-29",
+            "end_date": "2025-09-27",
+            "dimensions": [],
+        },
+        "unit_measures": ["iso4217:USD"],
+    }
+
+    duplicate_fact = {
+        **base_fact,
+        "fact_id": "fact-002",
+        "context_ref": "FY2025_COPY",
+    }
+
+    monkeypatch.setattr(
+        sec_adapter,
+        "enrich_facts_with_contexts",
+        lambda facts, contexts, units: [
+            base_fact,
+            duplicate_fact,
+        ],
+    )
+
+    result = sec_adapter.SECXBRLExtractor().extract(
+        ExtractionRequest(file_path="report.html")
+    )
+
+    assert len(result.metrics) == 1
+    assert result.metadata["duplicate_fact_count"] == 1
+    assert result.metadata["duplicate_group_count"] == 1
+
+    evidence = result.metrics[0].evidence.metadata
+
+    assert evidence["duplicate_count"] == 2
+    assert evidence["duplicate_fact_ids"] == [
+        "fact-001",
+        "fact-002",
+    ]
+
+
+def test_extract_preserves_facts_with_different_dimensions(
+    sec_data,
+    monkeypatch,
+):
+    base_fact = {
+        "name": "Revenue",
+        "context_ref": "FY2025",
+        "unit_ref": "USD",
+        "scale": "6",
+        "sign": None,
+        "decimals": "-6",
+        "format": None,
+        "fact_id": "fact-001",
+        "raw_value": "100",
+        "context": {
+            "period_type": "duration",
+            "start_date": "2024-09-29",
+            "end_date": "2025-09-27",
+            "dimensions": [],
+        },
+        "unit_measures": ["iso4217:USD"],
+    }
+
+    segment_fact = {
+        **base_fact,
+        "fact_id": "fact-002",
+        "context_ref": "SEGMENT",
+        "context": {
+            **base_fact["context"],
+            "dimensions": [
+                {
+                    "type": "explicit",
+                    "axis": "us-gaap:ProductOrServiceAxis",
+                    "member": "us-gaap:iPhoneMember",
+                }
+            ],
+        },
+    }
+
+    monkeypatch.setattr(
+        sec_adapter,
+        "enrich_facts_with_contexts",
+        lambda facts, contexts, units: [
+            base_fact,
+            segment_fact,
+        ],
+    )
+
+    result = sec_adapter.SECXBRLExtractor().extract(
+        ExtractionRequest(file_path="report.html")
+    )
+
+    assert len(result.metrics) == 2
+    assert result.metadata["duplicate_fact_count"] == 0
+    assert result.metadata["duplicate_group_count"] == 0

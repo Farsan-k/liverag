@@ -22,6 +22,7 @@ from app.analysis.schemas import (
 from sqlalchemy.orm import Session
 from types import SimpleNamespace
 
+
 # ============================================================
 # EXISTING FILE STORAGE TESTS
 # ============================================================
@@ -183,7 +184,7 @@ def financial_db(monkeypatch):
             company="Apple Inc.",
             expected_cik="0000320193",
             company_id=company.id,
-            extraction_status="completed",
+            metrics_extraction_status="completed",
         )
 
         session.add(document)
@@ -290,8 +291,6 @@ def test_store_and_retrieve_quarterly_financial_metrics(
     assert ytd_record["value"] == Decimal("364357000000")
 
 
-
-
 def test_failed_metric_replacement_preserves_existing_metrics(
     financial_db,
     monkeypatch,
@@ -371,8 +370,6 @@ def test_failed_metric_replacement_preserves_existing_metrics(
     assert after[0]["fiscal_year"] == 2026
     assert after[0]["fiscal_period"] == "Q3"
     assert after[0]["period_scope"] == "standalone"
-
-
 
 
 def test_create_financial_document_links_verified_company(

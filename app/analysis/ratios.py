@@ -136,3 +136,23 @@ def debt_to_equity_ratio(
         raise ValueError("Total debt cannot be negative.")
 
     return debt / equity
+
+
+def quick_ratio(
+    current_assets: NumericInput,
+    inventory: NumericInput,
+    current_liabilities: NumericInput,
+) -> Decimal:
+    """(Current Assets - Inventory) / Current Liabilities."""
+    assets = _to_decimal(current_assets, "current_assets")
+    inv = _to_decimal(inventory, "inventory")
+    liabilities = _to_decimal(current_liabilities, "current_liabilities")
+
+    _validate_positive_denominator(liabilities, "current_liabilities")
+
+    if assets < 0:
+        raise ValueError("Current assets cannot be negative.")
+    if inv < 0:
+        raise ValueError("Inventory cannot be negative.")
+
+    return (assets - inv) / liabilities

@@ -56,6 +56,38 @@ def make_margin_analysis(value="27.60351186423687540984976004"):
     }
 
 
+
+def test_verifies_exact_revenue_growth_match():
+    result = verify_analysis(make_growth_analysis())
+    assert result["verified"] is True
+
+
+def test_verifies_revenue_growth_difference_equal_to_tolerance():
+    expected = Decimal("15.05979656911627951682161471")
+    reported = expected + Decimal("1e-20")
+
+    result = verify_analysis(make_growth_analysis(value=str(reported)))
+
+    assert result["verified"] is True
+
+
+def test_rejects_revenue_growth_difference_above_tolerance():
+    expected = Decimal("15.05979656911627951682161471")
+    reported = expected + Decimal("2e-20")
+
+    result = verify_analysis(make_growth_analysis(value=str(reported)))
+
+    assert result["verified"] is False
+
+
+def test_verifies_revenue_growth_difference_below_tolerance():
+    expected = Decimal("15.05979656911627951682161471")
+    reported = expected + Decimal("5e-21")
+
+    result = verify_analysis(make_growth_analysis(value=str(reported)))
+
+    assert result["verified"] is True
+
 def make_growth_analysis(value="15.05979656911627951682161471"):
     return {
         "calculations": [
@@ -177,6 +209,47 @@ def test_rejects_incorrect_calculation_value():
         "does not match" in error
         for error in result["errors"]
     )
+
+
+def test_verifies_exact_calculation_match():
+    result = verify_analysis(make_margin_analysis())
+
+    assert result["verified"] is True
+
+
+def test_verifies_difference_equal_to_tolerance():
+    expected = Decimal("27.60351186423687540984976004")
+    reported = expected + Decimal("1e-20")
+
+    result = verify_analysis(
+        make_margin_analysis(value=str(reported))
+    )
+
+    assert result["verified"] is True
+
+
+def test_rejects_difference_above_tolerance():
+    expected = Decimal("27.60351186423687540984976004")
+    reported = expected + Decimal("2e-20")
+
+    result = verify_analysis(
+        make_margin_analysis(value=str(reported))
+    )
+
+    assert result["verified"] is False
+
+
+def test_verifies_difference_below_tolerance():
+    expected = Decimal("27.60351186423687540984976004")
+    reported = expected + Decimal("5e-21")
+
+    result = verify_analysis(
+        make_margin_analysis(value=str(reported))
+    )
+
+    assert result["verified"] is True
+
+
 
 
 def test_rejects_different_companies():

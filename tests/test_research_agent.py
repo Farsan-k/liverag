@@ -238,3 +238,90 @@ def test_normalize_does_not_invent_quarterly_periods():
     )
 
     assert result.periods == []
+
+
+
+
+def test_normalize_classifies_direct_financial_fact_lookup():
+    plan = ResearchPlan(
+        company="Apple",
+        metrics=["Revenue"],
+        periods=[],
+    )
+
+    result = normalize_research_plan(
+        "What was Apple's revenue for Q3 FY2026?",
+        plan,
+    )
+
+    assert result.intent == "fact_lookup"
+    assert result.requires_calculation is False
+    assert result.periods == ["Q3 FY2026"]
+
+
+def test_normalize_extracts_plain_year_as_fiscal_year():
+    plan = ResearchPlan(
+        company="Apple",
+        metrics=["Revenue"],
+        periods=[],
+    )
+
+    result = normalize_research_plan(
+        "What was Apple's revenue in 2025?",
+        plan,
+    )
+
+    assert result.periods == ["FY2025"]
+    assert result.intent == "fact_lookup"
+    assert result.requires_calculation is False
+
+
+def test_normalize_classifies_how_much_revenue_as_fact_lookup():
+    plan = ResearchPlan(
+        company="Apple",
+        metrics=["Revenue"],
+        periods=[],
+    )
+
+    result = normalize_research_plan(
+        "How much revenue did Apple generate?",
+        plan,
+    )
+
+    assert result.intent == "fact_lookup"
+    assert result.requires_calculation is False
+
+
+
+
+def test_normalize_classifies_financial_calculation():
+    plan = ResearchPlan(
+        company="Apple",
+        metrics=["Revenue"],
+        periods=[],
+    )
+
+    result = normalize_research_plan(
+        "Calculate Apple's revenue growth between Q3 FY2025 and Q3 FY2026.",
+        plan,
+    )
+
+    assert result.intent == "calculation"
+    assert result.requires_calculation is True
+    assert result.analysis_type == "growth_analysis"
+
+
+def test_normalize_classifies_descriptive_financial_research():
+    plan = ResearchPlan(
+        company="Apple",
+        metrics=["Revenue"],
+        periods=[],
+    )
+
+    result = normalize_research_plan(
+        "What factors drove Apple's revenue growth?",
+        plan,
+    )
+
+    assert result.intent == "descriptive"
+    assert result.requires_calculation is False

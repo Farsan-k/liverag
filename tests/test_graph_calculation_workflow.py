@@ -1,8 +1,8 @@
 
 from unittest.mock import patch
+
 from app.agents.research_agent import ResearchPlan
 from app.graph.workflow import research_graph
-from app.validation import FALLBACK_ANSWER
 
 
 def mock_plan(question):
@@ -14,6 +14,7 @@ def mock_plan(question):
         requires_calculation=True,
         search_requirements=["Apple FY2026 Revenue"],
     )
+
 
 def mock_analysis(plan):
     return {
@@ -52,7 +53,7 @@ def test_calculation_path_runs_analysis_and_verification():
             side_effect=mock_plan,
         ),
         patch(
-            "app.graph.nodes.search_embeddings",
+            "app.graph.nodes.hybrid_search",
             return_value=[],
         ),
         patch(
@@ -96,7 +97,7 @@ def test_calculation_path_rejects_failed_verification():
             side_effect=mock_plan,
         ),
         patch(
-            "app.graph.nodes.search_embeddings",
+            "app.graph.nodes.hybrid_search",
             return_value=[],
         ),
         patch(
@@ -137,7 +138,7 @@ def test_calculation_path_does_not_require_qdrant_context():
             side_effect=mock_plan,
         ),
         patch(
-            "app.graph.nodes.search_embeddings",
+            "app.graph.nodes.hybrid_search",
             return_value=[],
         ),
         patch(

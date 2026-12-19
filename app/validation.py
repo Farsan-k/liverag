@@ -11,6 +11,38 @@ MONTH_NAMES = (
     "september", "october", "november", "december",
 )
 
+
+def normalize_financial_number(
+    number: str,
+    scale: str | None = None,
+    is_percentage: bool = False,
+) -> str:
+    """Convert financial numbers into a consistent numeric representation."""
+
+    value = Decimal(number.replace(",", ""))
+
+    if scale and not is_percentage:
+        scale_lower = scale.lower().rstrip("s")
+
+        multipliers = {
+            "thousand": Decimal("1000"),
+            "lakh": Decimal("100000"),
+            "lac": Decimal("100000"),
+            "crore": Decimal("10000000"),
+            "million": Decimal("1000000"),
+            "billion": Decimal("1000000000"),
+        }
+
+        multiplier = multipliers.get(scale_lower)
+
+        if multiplier is None:
+            raise ValueError(f"Unsupported financial scale: {scale}")
+
+        value *= multiplier
+
+    return format(value.normalize(), "f")
+
+
 def has_matching_time_period(question: str, context: str) -> bool:
     """Check whether requested years and months exist in the evidence."""
 
@@ -124,6 +156,9 @@ def has_matching_metric(question: str, context: str) -> bool:
     return True
 
 
+
+
+
 def has_matching_metric_period(
     question: str,
     context: str,
@@ -150,11 +185,7 @@ def has_matching_metric_period(
 
     metric_keywords = {
         "revenue": (
-            "revenue",
-            "net sales",
-            "total sales",
-            "sales",
-            "turnover",
+            "revenue", "net sales", "total sales", "sales", "turnover",
         ),
         "net profit": ("net profit", "net income"),
         "gross profit": ("gross profit",),
@@ -167,13 +198,12 @@ def has_matching_metric_period(
         "debt": ("debt",),
     }
 
-    # Detect metrics using both canonical names and their aliases.
     requested_metrics = [
         (metric, keywords)
         for metric, keywords in metric_keywords.items()
         if any(
             re.search(rf"\b{re.escape(keyword)}\b", question_lower)
-            for keyword in keywords
+            for keyword in (metric, *keywords)
         )
     ]
 
@@ -181,9 +211,7 @@ def has_matching_metric_period(
         return True
 
     specific_profit_metrics = {
-        "net profit",
-        "gross profit",
-        "operating profit",
+        "net profit", "gross profit", "operating profit",
     }
 
     if any(
@@ -191,68 +219,132 @@ def has_matching_metric_period(
         for metric, _ in requested_metrics
     ):
         requested_metrics = [
-            item
-            for item in requested_metrics
+            item for item in requested_metrics
             if item[0] != "profit"
         ]
 
-    clauses = re.split(
-        r"(?<=[.!?])\s+|[,;]|\s+(?:and|while|whereas|but)\s+",
-        context.lower(),
-        flags=re.IGNORECASE,
+    lines = [
+        line.strip()
+        for line in context.lower().splitlines()
+        if line.strip()
+    ]
+
+    year_pattern = r"(?<!\d)(?:fy\s*)?((?:19|20|21)\d{2})\b"
+
+    all_metric_keywords = tuple(
+        keyword
+        for keywords in metric_keywords.values()
+        for keyword in keywords
     )
+
+    def contains_metric(text: str) -> bool:
+        return any(
+            re.search(rf"\b{re.escape(keyword)}\b", text)
+            for keyword in all_metric_keywords
+        )
+
+    def is_period_heading(text: str) -> bool:
+        # Only inherit a period from an explicit heading/declaration.
+        # This prevents a date attached to one metric from leaking into
+        # a different metric in the preceding sentence.
+        return bool(
+            re.search(
+                r"\b(?:reporting\s+period|period)\s*[:\-]?|"
+                r"\bfor\s+the\s+(?:month|quarter|year)\s+of\b",
+                text,
+            )
+        )
 
     for metric, keywords in requested_metrics:
         supported = False
 
-        for index, clause in enumerate(clauses):
-            if not any(
-                re.search(rf"\b{re.escape(keyword)}\b", clause)
-                for keyword in keywords
-            ):
-                continue
+        for line_index, line in enumerate(lines):
+            sentences = re.split(r"(?<=[.!?])\s+", line)
 
-            effective_text = clause
+            for sentence_index, sentence in enumerate(sentences):
+                if not any(
+                    re.search(rf"\b{re.escape(keyword)}\b", sentence)
+                    for keyword in keywords
+                ):
+                    continue
 
-            # A reporting-period heading applies only to the next clause.
-            if index > 0 and re.search(
-                r"(?:reporting\s+period|period|for\s+the\s+period)\s*:",
-                clauses[index - 1],
-            ):
-                heading_match = re.search(
-                    r"(?:reporting\s+period|period|for\s+the\s+period)"
-                    r"\s*:\s*(.*)",
-                    clauses[index - 1],
-                )
+                # Begin with the metric's own sentence. Only explicitly
+                # labelled reporting-period headings may supply a period
+                # when the metric sentence itself has no date.
+                candidate_windows = [sentence]
 
-                if heading_match:
-                    effective_text = (
-                        f"{heading_match.group(1)} {clause}"
+                if sentence_index > 0:
+                    previous_sentence = sentences[sentence_index - 1].strip()
+                    if (
+                        is_period_heading(previous_sentence)
+                        and not contains_metric(previous_sentence)
+                    ):
+                        candidate_windows.append(
+                            previous_sentence + " " + sentence
+                        )
+
+                # Also support a reporting-period heading on the
+                # immediately preceding non-empty line.
+                if line_index > 0:
+                    previous_line = lines[line_index - 1]
+                    previous_years = re.findall(year_pattern, previous_line)
+
+                    previous_has_metric = contains_metric(previous_line)
+
+                    if (
+                        is_period_heading(previous_line)
+                        and not previous_has_metric
+                    ):
+                        candidate_windows.append(
+                            previous_line + " " + sentence
+                        )
+                    elif previous_years and not previous_has_metric:
+                        # Existing table layout: fiscal-year header
+                        # immediately above the metric row.
+                        candidate_windows.append(
+                            previous_line + " " + sentence
+                        )
+
+                # Existing table layout: metric label on one line,
+                # with its fiscal-year/value evidence on the next line.
+                if line_index + 1 < len(lines):
+                    next_line = lines[line_index + 1]
+                    next_years = set(re.findall(year_pattern, next_line))
+
+                    if requested_years and requested_years.issubset(next_years):
+                        candidate_windows.append(
+                            sentence + " " + next_line
+                        )
+
+                for window in candidate_windows:
+                    has_amount = bool(
+                        extract_normalized_numbers(
+                            window,
+                            exclude_years=True,
+                        )
                     )
 
-            has_amount = bool(
-                extract_normalized_numbers(
-                    clause,
-                    exclude_years=True,
-                )
-            )
+                    has_year = all(
+                        re.search(
+                            rf"(?<!\d)(?:fy\s*)?{year}\b",
+                            window,
+                        )
+                        for year in requested_years
+                    )
 
-            has_month = all(
-                re.search(rf"\b{month}\b", effective_text)
-                for month in requested_months
-            )
+                    has_month = all(
+                        re.search(rf"\b{month}\b", window)
+                        for month in requested_months
+                    )
 
-            # Supports both FY2025 and 2025.
-            has_year = all(
-                re.search(
-                    rf"(?<!\d)(?:fy\s*)?{year}\b",
-                    effective_text,
-                )
-                for year in requested_years
-            )
+                    if has_amount and has_year and has_month:
+                        supported = True
+                        break
 
-            if has_amount and has_month and has_year:
-                supported = True
+                if supported:
+                    break
+
+            if supported:
                 break
 
         if not supported:
@@ -276,21 +368,6 @@ FINANCIAL_SCALES = {
     "billions": Decimal("1000000000"),
 }
 
-def normalize_financial_number(
-    number: str,
-    scale: str | None = None,
-    is_percentage: bool = False,
-) -> str:
-    """Normalize financial amounts to a comparable numeric value."""
-
-    value = Decimal(number.replace(",", ""))
-
-    if scale:
-        value *= FINANCIAL_SCALES[scale.lower()]
-
-    normalized = format(value.normalize(), "f")
-
-    return f"{normalized}%" if is_percentage else normalized
 
 def extract_normalized_numbers(
     text: str,
@@ -310,6 +387,16 @@ def extract_normalized_numbers(
     numbers = set()
 
     for match in pattern.finditer(text):
+
+        # Ignore numbered-list markers such as:
+        # 1. iPhone Sales
+        # 2. Mac Sales
+        if re.match(
+            r"^\s*\d+\.\s",
+            text[match.start():],
+        ):
+            continue
+
         number = match.group("number")
         scale = match.group("scale")
         percentage = match.group("percentage")
@@ -332,6 +419,8 @@ def extract_normalized_numbers(
 
     return numbers
 
+
+
 def answer_numbers_match_context(answer: str, context: str) -> bool:
     """Reject numeric values that are not supported by the evidence."""
 
@@ -346,7 +435,7 @@ def is_descriptive_financial_question(question: str) -> bool:
     question_lower = question.lower()
 
     descriptive_patterns = (
-        r"\bwhat (?:drove|caused|explains?)\b",
+        r"\bwhat (?:factors?\s+)?(?:drove|caused|explains?)\b",
         r"\bwhy did .*\b(?:grow|increase|decline|decrease|change)\b",
         r"\b(?:drivers|factors|reasons) behind\b",
         r"\bwhat (?:were|are) the (?:main )?"
@@ -359,12 +448,24 @@ def is_descriptive_financial_question(question: str) -> bool:
         for pattern in descriptive_patterns
     )
 
+
 def answer_metric_numbers_match_context(
     question: str,
     answer: str,
     context: str,
 ) -> bool:
-    """Verify numeric answers for every requested financial metric."""
+    """
+    Verify financial metric numbers in the answer.
+
+    Descriptive questions do not require metric amounts.
+    Any numerical claims are still checked separately by
+    answer_numbers_match_context().
+    """
+
+    # Descriptive answers explain drivers, causes, and trends.
+    # They do not need to repeat financial amounts.
+    if is_descriptive_financial_question(question):
+        return True
 
     metric_keywords = {
         "revenue": ("sales", "turnover"),
@@ -396,6 +497,7 @@ def answer_metric_numbers_match_context(
         text: str,
         aliases: tuple[str, ...],
     ) -> set[str]:
+
         numbers = set()
 
         for sentence in re.split(r"(?<=[.!?])\s+", text):
@@ -429,7 +531,6 @@ def answer_metric_numbers_match_context(
 
         answer_numbers = metric_numbers(answer, aliases)
 
-        # Allow a number-only answer when exactly one metric was requested.
         if not answer_numbers and len(requested_metrics) == 1:
             answer_numbers = extract_normalized_numbers(
                 answer,
@@ -438,26 +539,17 @@ def answer_metric_numbers_match_context(
 
         evidence_numbers = metric_numbers(context, aliases)
 
-        # Descriptive questions do not require a metric amount in the answer.
-        if (
-            not answer_numbers
-            and is_descriptive_financial_question(question)
-        ):
-            continue
-
-        # Reject answers that omit the requested metric's amount.
         if not answer_numbers:
             return False
 
-        # Reject when the evidence has no supporting amount.
         if not evidence_numbers:
             return False
 
-        # Reject numbers that do not match the evidence.
         if not answer_numbers.issubset(evidence_numbers):
             return False
 
     return True
+
 
 def answer_currency_matches_context(
     answer: str,

@@ -13,12 +13,25 @@ class ResearchPlan(BaseModel):
 
     company: str | None = Field(
         default=None,
-        description="Company explicitly identified in the question.",
+        description="Primary company explicitly identified in the question.",
+    )
+
+    companies: list[str] = Field(
+        default_factory=list,
+        description="All companies explicitly identified in the question (for multi-company comparisons).",
     )
 
     metrics: list[str] = Field(
         default_factory=list,
         description="Financial metrics requested by the user.",
+    )
+
+    dimensions: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Explicit financial dimensions requested by the user, "
+            "such as product, service, or geographic categories."
+        ),
     )
 
     periods: list[str] = Field(
@@ -44,6 +57,12 @@ class ResearchPlan(BaseModel):
         "general_analysis",
     ] = "general_analysis"
 
+    intent: Literal[
+        "fact_lookup",
+        "calculation",
+        "descriptive",
+    ] = "descriptive"
+
     requires_calculation: bool = False
 
     search_requirements: list[str] = Field(
@@ -61,17 +80,40 @@ an accurate structured research plan.
 STRICT EXTRACTION RULES:
 
 1. COMPANY
-- Identify the company mentioned in the question.
+- Identify the company or companies mentioned in the question.
+- Set `company` to the primary company (or first company if comparing multiple).
+- Set `companies` to the list of all identified companies.
 - Do not invent a company.
-- If no company is identifiable, return null.
+- If no company is identifiable, return null for `company` and [] for `companies`.
 
 2. FINANCIAL METRICS
 - Extract only metrics requested or clearly necessary.
-- Examples: Revenue, Net Income, EBITDA, Operating Cash Flow,
-  Gross Profit, Net Profit Margin, EPS.
+- Examples: Revenue, Net Income, Gross Profit, Operating Income,
+  Cost of Revenue, Operating Expenses, EBITDA, EPS,
+  Total Assets, Current Assets, Non-current Assets, Total Liabilities,
+  Current Liabilities, Total Equity, Total Debt, Working Capital,
+  Operating Cash Flow, Investing Cash Flow, Financing Cash Flow,
+  Capital Expenditure, Free Cash Flow, Gross Profit Margin,
+  Operating Profit Margin, Net Profit Margin, Current Ratio,
+  Quick Ratio, Debt to Equity Ratio, Return on Assets, Return on Equity.
 - Do not invent additional metrics.
 
-3. REPORTING PERIODS
+3. FINANCIAL DIMENSIONS
+- Extract product, service, or geographic categories only when explicitly requested.
+- Use the XBRL dimension key and member values below when applicable:
+  - iPhone -> {"srt:ProductOrServiceAxis": "aapl:IPhoneMember"}
+  - Mac -> {"srt:ProductOrServiceAxis": "aapl:MacMember"}
+  - iPad -> {"srt:ProductOrServiceAxis": "aapl:IPadMember"}
+  - Services -> {"srt:ProductOrServiceAxis": "us-gaap:ServiceMember"}
+  - Products -> {"srt:ProductOrServiceAxis": "us-gaap:ProductMember"}
+  - Americas -> {"srt:StatementGeographicalAxis": "aapl:AmericasSegmentMember"}
+  - Europe -> {"srt:StatementGeographicalAxis": "aapl:EuropeSegmentMember"}
+  - Greater China -> {"srt:StatementGeographicalAxis": "aapl:GreaterChinaSegmentMember"}
+  - Japan -> {"srt:StatementGeographicalAxis": "aapl:JapanSegmentMember"}
+- Return an empty object when no category is explicitly requested.
+- Do not assign a product or geographic dimension to total or consolidated company financials.
+
+4. REPORTING PERIODS
 - Extract only reporting periods explicitly mentioned.
 - Recognize annual periods such as FY2024 and FY2025.
 - Recognize quarterly periods such as Q1 FY2026, Q2 FY2026,
@@ -84,43 +126,50 @@ STRICT EXTRACTION RULES:
 - For a period range, identify the relevant periods without
   inventing unsupported dates.
 
-4. REPORTING SCOPE
+5. REPORTING SCOPE
 - Identify standalone when explicitly requested.
 - Identify YTD or year-to-date when explicitly requested.
 - Never assume standalone or YTD when the user does not specify it.
 - Return null when the reporting scope is not specified.
 
-5. ANALYSIS TYPE
+6. ANALYSIS TYPE
 
 Choose the most appropriate category:
 
 - summary: General financial overview or summary.
-- comparison: Comparing two or more financial values.
+- comparison: Comparing two or more financial values or companies.
 - trend_analysis: Examining changes over time.
 - ratio_analysis: Profit margins and financial ratios.
 - growth_analysis: Revenue, profit or other growth calculations.
 - cash_flow_analysis: Cash flow-specific analysis.
 - general_analysis: Other financial questions.
 
-Important examples:
-- Net profit margin calculation -> ratio_analysis.
-- Revenue growth comparison -> growth_analysis.
-- Operating cash flow trend -> cash_flow_analysis.
-- General company financial summary -> summary.
+7. INTENT CLASSIFICATION
 
-6. CALCULATION REQUIREMENT
+Choose exactly one intent:
+
+- fact_lookup: The user wants an existing financial figure,
+  such as revenue, net income, assets or liabilities.
+- calculation: The user explicitly requests a calculation,
+  such as growth percentage, profit margin, ratio, working capital,
+  free cash flow, or numerical comparison.
+- descriptive: The user wants an explanation, interpretation,
+  business drivers, causes or general financial discussion.
+
+8. CALCULATION REQUIREMENT
 
 Set requires_calculation to true when the question requires:
 - Growth percentage calculations.
 - Profit margin calculations.
 - Financial ratio calculations.
+- Working capital or free cash flow calculations.
 - Numerical comparisons or differences.
 - Trend calculations.
 
-Set it to false when the user only requests a descriptive summary
-or extraction of an existing financial figure.
+Set it to false when the user only requests a descriptive
+explanation or extraction of an existing financial figure.
 
-7. SEARCH REQUIREMENTS
+9. SEARCH REQUIREMENTS
 - Create searches using only the identified company, metrics
   and reporting periods.
 - Never invent a reporting period to construct a search.
@@ -128,7 +177,7 @@ or extraction of an existing financial figure.
   does not assume a particular period.
 - Return an empty list if no useful search can be constructed.
 
-8. GENERAL SAFETY
+10. GENERAL SAFETY
 - Never invent financial figures.
 - Never invent companies, reporting periods or metrics.
 - Do not answer the user's financial question.
@@ -150,9 +199,28 @@ def normalize_research_plan(
     - Quarterly periods (Q1 FY2026, FY2026 Q3)
     - Fiscal-year ranges
     - Standalone and YTD reporting scopes
+    - Fact lookup, calculation and descriptive intents
+    - Single and multi-company identification
     """
 
     question_lower = question.lower()
+
+    # --------------------------------------------------
+    # 0. Synchronize company and companies fields
+    # --------------------------------------------------
+
+    companies = [
+        c.strip() for c in (plan.companies or [])
+        if isinstance(c, str) and c.strip()
+    ]
+    if plan.company and plan.company.strip():
+        primary = plan.company.strip()
+        if not any(c.casefold() == primary.casefold() for c in companies):
+            companies.insert(0, primary)
+        plan.company = primary
+    elif companies:
+        plan.company = companies[0]
+    plan.companies = list(dict.fromkeys(companies))
 
     # --------------------------------------------------
     # 1. Extract financial metrics from the question
@@ -160,9 +228,25 @@ def normalize_research_plan(
 
     metric_patterns = {
         "Operating Cash Flow": [
-            r"\boperating cash flow\b",
-            r"\boperating cash flows\b",
+            r"\boperating cash flows?\b",
             r"\bcash flow from operations\b",
+            r"\bcash generated by operating activities\b",
+        ],
+        "Investing Cash Flow": [
+            r"\binvesting cash flows?\b",
+            r"\bcash flow from investing activities\b",
+        ],
+        "Financing Cash Flow": [
+            r"\bfinancing cash flows?\b",
+            r"\bcash flow from financing activities\b",
+        ],
+        "Free Cash Flow": [
+            r"\bfree cash flow\b",
+            r"\bfcf\b",
+        ],
+        "Capital Expenditure": [
+            r"\bcapital expenditures?\b",
+            r"\bcapex\b",
         ],
         "Net Profit Margin": [
             r"\bnet profit margin\b",
@@ -172,10 +256,40 @@ def normalize_research_plan(
             r"\bgross profit margin\b",
             r"\bgross margin\b",
         ],
+        "Operating Profit Margin": [
+            r"\boperating profit margin\b",
+            r"\boperating margin\b",
+        ],
+        "Current Ratio": [
+            r"\bcurrent ratio\b",
+        ],
+        "Quick Ratio": [
+            r"\bquick ratio\b",
+            r"\bacid test ratio\b",
+        ],
+        "Debt to Equity Ratio": [
+            r"\bdebt[\s-]+to[\s-]+equity(?:\s+ratio)?\b",
+        ],
+        "Return on Assets": [
+            r"\breturn on assets\b",
+            r"\broa\b",
+        ],
+        "Return on Equity": [
+            r"\breturn on equity\b",
+            r"\broe\b",
+        ],
+        "Working Capital": [
+            r"\bworking capital\b",
+        ],
         "Revenue": [
-            r"\brevenue\b",
-            r"\brevenues\b",
+            r"\brevenues?\b",
             r"\bnet sales\b",
+        ],
+        "Cost of Revenue": [
+            r"\bcost of revenues?\b",
+            r"\bcost of sales\b",
+            r"\bcost of goods sold\b",
+            r"\bcogs\b",
         ],
         "Net Income": [
             r"\bnet income\b",
@@ -184,6 +298,13 @@ def normalize_research_plan(
         "Operating Income": [
             r"\boperating income\b",
             r"\boperating profit\b",
+        ],
+        "Operating Expenses": [
+            r"\boperating expenses\b",
+        ],
+        "Research and Development Expenses": [
+            r"\bresearch and development(?:\s+expenses)?\b",
+            r"\br&d(?:\s+expenses)?\b",
         ],
         "EBITDA": [
             r"\bebitda\b",
@@ -195,8 +316,38 @@ def normalize_research_plan(
         "Gross Profit": [
             r"\bgross profit\b",
         ],
-        "Free Cash Flow": [
-            r"\bfree cash flow\b",
+        "Current Assets": [
+            r"\bcurrent assets\b",
+        ],
+        "Non-current Assets": [
+            r"\bnon[\s-]+current assets\b",
+        ],
+        "Total Assets": [
+            r"\btotal assets\b",
+        ],
+        "Current Liabilities": [
+            r"\bcurrent liabilities\b",
+        ],
+        "Non-current Liabilities": [
+            r"\bnon[\s-]+current liabilities\b",
+        ],
+        "Total Liabilities": [
+            r"\btotal liabilities\b",
+        ],
+        "Total Equity": [
+            r"\btotal equity\b",
+            r"\bshareholders?['’]?\s+equity\b",
+            r"\bstockholders?['’]?\s+equity\b",
+        ],
+        "Total Debt": [
+            r"\btotal debt\b",
+        ],
+        "Inventory": [
+            r"\binventory\b",
+            r"\binventories\b",
+        ],
+        "Cash and Cash Equivalents": [
+            r"\bcash and cash equivalents\b",
         ],
     }
 
@@ -207,13 +358,76 @@ def normalize_research_plan(
             re.search(pattern, question_lower)
             for pattern in patterns
         ):
+            # Avoid matching "Current Assets" inside "Non-current Assets"
+            if metric == "Current Assets" and re.search(
+                r"\bnon[\s-]+current assets\b", question_lower
+            ) and not re.search(r"(?<!non[\s-])\bcurrent assets\b", question_lower):
+                continue
+            if metric == "Current Liabilities" and re.search(
+                r"\bnon[\s-]+current liabilities\b", question_lower
+            ) and not re.search(r"(?<!non[\s-])\bcurrent liabilities\b", question_lower):
+                continue
             extracted_metrics.append(metric)
 
     if extracted_metrics:
         plan.metrics = extracted_metrics
 
     # --------------------------------------------------
-    # 2. Extract quarterly fiscal periods
+    # 2. Extract explicitly requested product/service/geographic dimensions
+    # --------------------------------------------------
+
+    product_dimension = "srt:ProductOrServiceAxis"
+    product_dimension_patterns = {
+        "aapl:IPhoneMember": [r"\biphones?\b"],
+        "aapl:MacMember": [r"\bmacs?\b"],
+        "aapl:IPadMember": [r"\bipads?\b"],
+        "us-gaap:ServiceMember": [r"\bservices?\b"],
+        "us-gaap:ProductMember": [r"\bproducts?\b"],
+    }
+
+    geo_dimension = "srt:StatementGeographicalAxis"
+    geo_dimension_patterns = {
+        "aapl:AmericasSegmentMember": [r"\bamericas\b"],
+        "aapl:EuropeSegmentMember": [r"\beurope\b"],
+        "aapl:GreaterChinaSegmentMember": [r"\bgreater china\b"],
+        "aapl:JapanSegmentMember": [r"\bjapan\b"],
+        "aapl:RestOfAsiaPacificSegmentMember": [r"\brest of asia pacific\b"],
+    }
+
+    matched_product = {
+        member: patterns
+        for member, patterns in product_dimension_patterns.items()
+        if any(
+            re.search(pattern, question_lower)
+            for pattern in patterns
+        )
+    }
+
+    matched_geo = {
+        member: patterns
+        for member, patterns in geo_dimension_patterns.items()
+        if any(
+            re.search(pattern, question_lower)
+            for pattern in patterns
+        )
+    }
+
+    # Only assign a single dimension when the question identifies one category.
+    # Multi-category questions need a comparison workflow rather than silently
+    # selecting one dimension.
+    if len(matched_product) == 1 and not matched_geo:
+        plan.dimensions = {
+            product_dimension: next(iter(matched_product))
+        }
+    elif len(matched_geo) == 1 and not matched_product:
+        plan.dimensions = {
+            geo_dimension: next(iter(matched_geo))
+        }
+    else:
+        plan.dimensions = {}
+
+    # --------------------------------------------------
+    # 3. Extract quarterly fiscal periods
     # --------------------------------------------------
 
     quarter_pattern = re.compile(
@@ -246,12 +460,13 @@ def normalize_research_plan(
         )
 
     # --------------------------------------------------
-    # 3. Extract annual fiscal years
+    # 4. Extract annual fiscal years
     # --------------------------------------------------
 
     fiscal_year_matches = list(
         re.finditer(
-            r"\bFY[\s-]?(\d{4})\b",
+            r"\b(?:FY[\s-]?|fiscal\s+year\s+|financial\s+year\s+|"
+            r"(?:in|for|during)\s+)(\d{4})\b",
             question,
             flags=re.IGNORECASE,
         )
@@ -274,7 +489,7 @@ def normalize_research_plan(
         )
 
     # --------------------------------------------------
-    # 4. Expand explicitly requested fiscal-year ranges
+    # 5. Expand explicitly requested fiscal-year ranges
     # --------------------------------------------------
 
     range_match = re.search(
@@ -301,7 +516,7 @@ def normalize_research_plan(
             ]
 
     # --------------------------------------------------
-    # 5. Build normalized reporting periods
+    # 6. Build normalized reporting periods
     # --------------------------------------------------
 
     if quarterly_periods:
@@ -321,7 +536,7 @@ def normalize_research_plan(
         plan.periods = []
 
     # --------------------------------------------------
-    # 6. Extract explicitly requested reporting scope
+    # 7. Extract explicitly requested reporting scope
     # --------------------------------------------------
 
     standalone_requested = bool(
@@ -349,17 +564,40 @@ def normalize_research_plan(
         plan.period_scope = None
 
     # --------------------------------------------------
-    # 7. Correct analysis classification
+    # 8. Determine descriptive intent
     # --------------------------------------------------
 
-    if re.search(
-        r"\b(cash flow|cash flows)\b",
+    descriptive_patterns = [
+        r"\bwhy\b",
+        r"\bwhat factors?\b",
+        r"\bwhat drove\b",
+        r"\bdrivers?\b",
+        r"\bcaused\b",
+        r"\bexplain\b",
+        r"\bimpact\b",
+    ]
+
+    is_descriptive = any(
+        re.search(pattern, question_lower)
+        for pattern in descriptive_patterns
+    )
+
+    # --------------------------------------------------
+    # 9. Correct analysis classification
+    # --------------------------------------------------
+
+    if is_descriptive:
+        plan.analysis_type = "general_analysis"
+
+    elif re.search(
+        r"\b(cash flow|cash flows|free cash flow|fcf)\b",
         question_lower,
     ):
         plan.analysis_type = "cash_flow_analysis"
 
     elif re.search(
-        r"\b(margin|margins|financial ratio|ratios)\b",
+        r"\b(margin|margins|financial ratio|ratios|current ratio|quick ratio|"
+        r"debt[\s-]+to[\s-]+equity|return on assets|roa|return on equity|roe)\b",
         question_lower,
     ):
         plan.analysis_type = "ratio_analysis"
@@ -389,71 +627,99 @@ def normalize_research_plan(
         plan.analysis_type = "summary"
 
     # --------------------------------------------------
-    # 8. Determine whether calculation is required
+    # 10. Determine intent and calculation requirement
     # --------------------------------------------------
 
     calculation_patterns = [
         r"\bcalculate\b",
         r"\bcompute\b",
         r"\bpercentage\b",
-        r"\bgrowth\b",
         r"\bgrowth rate\b",
         r"\bmargin\b",
+        r"\bcurrent ratio\b",
+        r"\bquick ratio\b",
+        r"\bdebt[\s-]+to[\s-]+equity\b",
+        r"\breturn on assets\b",
+        r"\breturn on equity\b",
+        r"\broa\b",
+        r"\broe\b",
+        r"\bfree cash flow\b",
+        r"\bworking capital\b",
         r"\bcompare\b",
         r"\bcomparison\b",
+        r"\bversus\b",
+        r"\bvs\.?\b",
         r"\bdifference\b",
         r"\bchange\b",
         r"\btrend\b",
         r"\btrends\b",
-        r"\bhow much\b",
     ]
 
-    plan.requires_calculation = any(
-        re.search(pattern, question_lower)
-        for pattern in calculation_patterns
+    plan.requires_calculation = (
+        not is_descriptive
+        and any(
+            re.search(pattern, question_lower)
+            for pattern in calculation_patterns
+        )
     )
 
+    if is_descriptive:
+        plan.intent = "descriptive"
+
+    elif plan.requires_calculation:
+        plan.intent = "calculation"
+
+    elif plan.metrics:
+        plan.intent = "fact_lookup"
+
+    else:
+        plan.intent = "descriptive"
+
     # --------------------------------------------------
-    # 9. Generate search requirements deterministically
+    # 11. Generate search requirements deterministically
     # --------------------------------------------------
 
     search_requirements = []
+    target_companies = plan.companies or ([plan.company] if plan.company else [])
 
     if plan.metrics:
         for metric in plan.metrics:
 
             if plan.periods:
                 for period in plan.periods:
-                    parts = []
-
-                    if plan.company:
-                        parts.append(plan.company)
-
-                    parts.extend([period, metric])
-
-                    if plan.period_scope:
-                        parts.append(plan.period_scope)
-
-                    search_requirements.append(
-                        " ".join(parts)
-                    )
+                    if target_companies:
+                        for comp in target_companies:
+                            parts = [comp, period, metric]
+                            if plan.dimensions:
+                                parts.append(next(iter(plan.dimensions.values())))
+                            if plan.period_scope:
+                                parts.append(plan.period_scope)
+                            search_requirements.append(" ".join(parts))
+                    else:
+                        parts = [period, metric]
+                        if plan.dimensions:
+                            parts.append(next(iter(plan.dimensions.values())))
+                        if plan.period_scope:
+                            parts.append(plan.period_scope)
+                        search_requirements.append(" ".join(parts))
 
             else:
-                parts = []
+                if target_companies:
+                    for comp in target_companies:
+                        parts = [comp, metric]
+                        if plan.dimensions:
+                            parts.append(next(iter(plan.dimensions.values())))
+                        search_requirements.append(" ".join(parts))
+                else:
+                    parts = [metric]
+                    if plan.dimensions:
+                        parts.append(next(iter(plan.dimensions.values())))
+                    search_requirements.append(" ".join(parts))
 
-                if plan.company:
-                    parts.append(plan.company)
+    elif target_companies:
+        search_requirements.extend(target_companies)
 
-                parts.append(metric)
-
-                search_requirements.append(
-                    " ".join(parts)
-                )
-
-    elif plan.company:
-        search_requirements.append(plan.company)
-
-    plan.search_requirements = search_requirements
+    plan.search_requirements = list(dict.fromkeys(search_requirements))
 
     return plan
 
@@ -513,3 +779,123 @@ def create_research_plan(question: str) -> ResearchPlan:
         raise RuntimeError(
             f"Research planning failed: {exc}"
         ) from exc
+
+
+
+class RetrievalQueryPlan(BaseModel):
+    """Retrieval-optimized search queries generated from a research question."""
+
+    queries: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Up to five distinct search queries that retrieve evidence "
+            "needed to answer the original financial question."
+        ),
+    )
+
+
+RETRIEVAL_QUERY_SYSTEM_PROMPT = """
+You are the Retrieval Query Generator for Finova AI.
+
+Your task is to generate up to five search queries that help retrieve
+relevant evidence from financial documents.
+
+You will receive:
+- The original user question
+- The structured research plan
+
+RULES:
+
+1. Preserve the original question's intent.
+2. Use the company, metrics, and reporting periods from the research plan.
+3. Never invent companies, financial metrics, or reporting periods.
+4. Use relevant financial terminology and document terminology.
+5. Break complex questions into complementary searches when useful.
+6. For geographic or segment questions, include relevant terms such as
+   geographic net sales, operating segments, regional performance,
+   and segment comparisons when appropriate.
+7. For product-versus-service questions, search for both categories
+   and their comparative financial evidence.
+8. Queries must be concise and suitable for hybrid semantic and keyword search.
+9. Do not answer the original question.
+10. Avoid duplicate or nearly identical queries.
+11. Return no more than five queries.
+
+Return only the structured output.
+"""
+
+
+def generate_retrieval_queries(
+    question: str,
+    plan: ResearchPlan,
+) -> list[str]:
+    """
+    Generate retrieval-optimized queries using the existing Ollama model.
+
+    Returns an empty list if generation fails, allowing the retrieval
+    pipeline to continue using its existing search queries.
+    """
+
+    if not question or not question.strip():
+        return []
+
+    try:
+        response = ollama.chat(
+            model=MODEL_NAME,
+            messages=[
+                {
+                    "role": "system",
+                    "content": RETRIEVAL_QUERY_SYSTEM_PROMPT,
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Original question:\n{question.strip()}\n\n"
+                        f"Research plan:\n{plan.model_dump_json(indent=2)}"
+                    ),
+                },
+            ],
+            format=RetrievalQueryPlan.model_json_schema(),
+            options={
+                "temperature": 0,
+            },
+        )
+
+        content = response["message"]["content"].strip()
+
+        if not content:
+            return []
+
+        query_plan = RetrievalQueryPlan.model_validate_json(content)
+
+        # Remove empty queries and duplicates while preserving order.
+        cleaned_queries = []
+        seen_queries = set()
+
+        for query in query_plan.queries:
+            if not isinstance(query, str):
+                continue
+
+            cleaned_query = " ".join(query.split()).strip()
+
+            if not cleaned_query:
+                continue
+
+            normalized_query = cleaned_query.casefold()
+
+            if normalized_query in seen_queries:
+                continue
+
+            seen_queries.add(normalized_query)
+            cleaned_queries.append(cleaned_query)
+
+            if len(cleaned_queries) == 5:
+                break
+
+        return cleaned_queries
+
+    except Exception as exc:
+        print(
+            f"WARNING: Retrieval query generation failed: {exc}"
+        )
+        return []

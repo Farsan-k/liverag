@@ -11,6 +11,7 @@ from app.database import SessionLocal
 from app.crud import get_financial_metrics
 from app.company_identity import resolve_company
 
+from app.analysis.metrics import get_metric_query_variants
 from app.analysis.schemas import FinancialMetric
 from app.analysis.fact_selection import FactSelectionRequest
 from app.analysis.resolution import (
@@ -129,6 +130,33 @@ def _company_resolution_failure(
     )
 
 
+def _fetch_metric_records(
+    *,
+    metric: str,
+    company_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch financial metric records, falling back to metric aliases/XBRL names."""
+    kwargs: dict[str, Any] = {"metric": metric}
+    if company_id is not None:
+        kwargs["company_id"] = company_id
+
+    records = get_financial_metrics(**kwargs)
+    if records:
+        return records
+
+    for variant in get_metric_query_variants(metric):
+        if variant.casefold() == metric.strip().casefold():
+            continue
+        variant_kwargs: dict[str, Any] = {"metric": variant}
+        if company_id is not None:
+            variant_kwargs["company_id"] = company_id
+        variant_records = get_financial_metrics(**variant_kwargs)
+        if variant_records:
+            records.extend(variant_records)
+
+    return records
+
+
 def resolve_metric_from_database(
     request: FactSelectionRequest,
 ) -> ResolutionResult:
@@ -167,7 +195,7 @@ def resolve_metric_from_database(
             company=canonical_name,
         )
 
-        records = get_financial_metrics(
+        records = _fetch_metric_records(
             company_id=company_id,
             metric=request.metric,
         )
@@ -176,7 +204,7 @@ def resolve_metric_from_database(
         # Preserve support for requests without a company filter.
         selection_request = request
 
-        records = get_financial_metrics(
+        records = _fetch_metric_records(
             metric=request.metric,
         )
 
@@ -188,6 +216,122 @@ def resolve_metric_from_database(
     return resolve_financial_fact(
         metrics=metrics,
         request=selection_request,
+    )
+
+
+def resolve_instant_metric_from_database(
+    company: str,
+    metric: str,
+    *,
+    fiscal_year: int | None = None,
+    fiscal_period: str | None = None,
+    instant_date: date | None = None,
+    dimensions: dict[str, str] | None = None,
+) -> ResolutionResult:
+    """
+    Resolve a point-in-time (instant) balance sheet metric.
+
+    Matches by explicit instant_date first, then by (fiscal_year, fiscal_period),
+    and finally falls back to matching the instant_date to the end_date of the
+    company's known reporting period (handling comparative prior-year balance-sheet
+    rows whose fiscal_year column may be NULL).
+    """
+    requested_dimensions = dimensions or {}
+
+    if instant_date is not None:
+        return resolve_metric_from_database(
+            FactSelectionRequest(
+                company=company,
+                metric=metric,
+                instant_date=instant_date.isoformat(),
+                dimensions=requested_dimensions,
+                consolidated_only=not bool(requested_dimensions),
+            )
+        )
+
+    identity = _resolve_company_identity(company)
+    if identity["status"] != "resolved":
+        return _company_resolution_failure(
+            status=identity["status"],
+            reason=identity["reason"],
+        )
+
+    records = _fetch_metric_records(
+        company_id=identity["company_id"],
+        metric=metric,
+    )
+    instant_records = [
+        r for r in records
+        if r.get("period_type") == "instant"
+        and r.get("instant_date") is not None
+        and (
+            bool(requested_dimensions)
+            or not r.get("dimensions")
+        )
+    ]
+
+    if not instant_records:
+        return ResolutionResult(
+            status="not_found",
+            selected=None,
+            candidates=(),
+            duplicate_sources=(),
+            rejected_count=0,
+            reason=f"No instant records found for {metric}.",
+        )
+
+    target_date: date | None = None
+    if fiscal_year is not None:
+        # 1. Exact fiscal metadata match on instant records
+        exact_matches = [
+            r for r in instant_records
+            if r.get("fiscal_year") == fiscal_year
+            and (
+                fiscal_period is None
+                or r.get("fiscal_period") == fiscal_period
+            )
+        ]
+        if exact_matches:
+            target_date = max(r["instant_date"] for r in exact_matches)
+        else:
+            # 2. Match against known duration end_date for that fiscal year/period
+            duration_periods = get_available_reporting_periods(company, "Revenue")
+            for p in duration_periods:
+                if p.get("fiscal_year") == fiscal_year and (
+                    fiscal_period is None
+                    or p.get("fiscal_period") == fiscal_period
+                ):
+                    target_date = p["end_date"]
+                    break
+            # 3. Fallback: instant_date in that calendar/fiscal year
+            if target_date is None:
+                year_matches = [
+                    r for r in instant_records
+                    if r["instant_date"].year == fiscal_year
+                ]
+                if year_matches:
+                    target_date = max(r["instant_date"] for r in year_matches)
+    else:
+        target_date = max(r["instant_date"] for r in instant_records)
+
+    if target_date is None:
+        return ResolutionResult(
+            status="not_found",
+            selected=None,
+            candidates=(),
+            duplicate_sources=(),
+            rejected_count=len(instant_records),
+            reason=f"No instant balance-sheet date resolved for {metric}.",
+        )
+
+    return resolve_metric_from_database(
+        FactSelectionRequest(
+            company=company,
+            metric=metric,
+            instant_date=target_date.isoformat(),
+            dimensions=requested_dimensions,
+            consolidated_only=not bool(requested_dimensions),
+        )
     )
 
 
@@ -435,3 +579,235 @@ def resolve_fiscal_quarter_period(
         )
 
     return matches[0]
+
+
+
+
+
+def _serialize_structured_evidence(record: dict[str, Any]) -> dict[str, Any]:
+    """Convert a database financial record into JSON-friendly evidence."""
+
+    def serialize_date(value):
+        return value.isoformat() if value is not None else None
+
+    return {
+        "source_document_id": record.get("source_document_id"),
+        "company_id": record.get("company_id"),
+        "company": record.get("company"),
+        "metric": record.get("metric"),
+        "value": str(record.get("value")),
+        "unit": record.get("unit"),
+        "currency": record.get("currency"),
+
+        "period": {
+            "period_type": record.get("period_type"),
+            "period_label": record.get("period_label"),
+            "start_date": serialize_date(record.get("start_date")),
+            "end_date": serialize_date(record.get("end_date")),
+            "instant_date": serialize_date(record.get("instant_date")),
+            "fiscal_year": record.get("fiscal_year"),
+            "fiscal_period": record.get("fiscal_period"),
+            "period_scope": record.get("period_scope"),
+        },
+
+        "dimensions": record.get("dimensions") or {},
+        "provenance": record.get("provenance") or {},
+        "evidence": record.get("evidence") or {},
+        "confidence": record.get("confidence"),
+    }
+
+
+def retrieve_structured_evidence(
+    company: str,
+    metrics: list[str],
+    periods: list[str],
+    period_scope: str | None = None,
+    include_prior_period: bool = True,
+) -> dict[str, Any]:
+    """
+    Retrieve structured financial evidence for descriptive research.
+
+    Retrieves the requested reporting periods and, optionally,
+    comparable prior-year periods.
+
+    Preserves consolidated and dimensional financial records separately.
+    Does not perform financial calculations.
+    """
+
+    if not company or not company.strip():
+        return {
+            "status": "invalid_request",
+            "reason": "A valid company name is required.",
+            "records": [],
+        }
+
+    if not metrics:
+        return {
+            "status": "invalid_request",
+            "reason": "At least one financial metric is required.",
+            "records": [],
+        }
+
+    if not periods:
+        return {
+            "status": "no_period_requested",
+            "reason": "No explicit reporting period was provided.",
+            "records": [],
+        }
+
+    if period_scope not in (None, "standalone", "ytd"):
+        return {
+            "status": "invalid_request",
+            "reason": "Invalid reporting period scope.",
+            "records": [],
+        }
+
+    identity = _resolve_company_identity(company)
+
+    if identity["status"] != "resolved":
+        return {
+            "status": identity["status"],
+            "reason": identity["reason"],
+            "company_id": None,
+            "records": [],
+        }
+
+    company_id = identity["company_id"]
+    canonical_name = identity["canonical_name"]
+
+    requested_periods = []
+    for period in periods:
+        quarter_match = re.fullmatch(
+            r"(Q[1-4])\s+FY(\d{4})",
+            period.strip(),
+            re.IGNORECASE,
+        )
+
+        annual_match = re.fullmatch(
+            r"FY[\s-]?(\d{4})",
+            period.strip(),
+            re.IGNORECASE,
+        )
+
+        if quarter_match:
+            requested_periods.append({
+                "fiscal_year": int(quarter_match.group(2)),
+                "fiscal_period": quarter_match.group(1).upper(),
+                "period_scope": period_scope,
+                "period_type": "quarter",
+            })
+
+        elif annual_match:
+            requested_periods.append({
+                "fiscal_year": int(annual_match.group(1)),
+                "fiscal_period": "FY",
+                "period_scope": "annual",
+                "period_type": "annual",
+            })
+
+        else:
+            return {
+                "status": "invalid_period",
+                "reason": f"Unsupported reporting period: {period}",
+                "company_id": company_id,
+                "records": [],
+            }
+
+    target_periods = list(requested_periods)
+
+    if include_prior_period:
+        for period in requested_periods:
+            previous_year = period["fiscal_year"] - 1
+
+            if previous_year < 1900:
+                continue
+
+            target_periods.append({
+                **period,
+                "fiscal_year": previous_year,
+            })
+
+    # Remove duplicate period selections.
+    unique_periods = {
+        (
+            item["fiscal_year"],
+            item["fiscal_period"],
+            item["period_scope"],
+        ): item
+        for item in target_periods
+    }
+
+    target_periods = list(unique_periods.values())
+
+    retrieved_records = []
+
+    for metric in metrics:
+        database_records = get_financial_metrics(
+            company_id=company_id,
+            metric=metric,
+        )
+
+        for record in database_records:
+            if record.get("period_type") != "duration":
+                continue
+
+            record_year = record.get("fiscal_year")
+            record_period = record.get("fiscal_period")
+            record_scope = record.get("period_scope")
+
+            for target in target_periods:
+                if record_year != target["fiscal_year"]:
+                    continue
+
+                if record_period != target["fiscal_period"]:
+                    continue
+
+                if target["period_type"] == "annual":
+                    if record_scope != "annual":
+                        continue
+
+                elif target["period_scope"] is not None:
+                    if record_scope != target["period_scope"]:
+                        continue
+
+                retrieved_records.append(
+                    _serialize_structured_evidence(record)
+                )
+                break
+
+    # Remove exact duplicate evidence records without
+    # merging records that have different dimensions or sources.
+    unique_records = []
+    seen = set()
+
+    for record in retrieved_records:
+        identity_key = (
+            record["source_document_id"],
+            record["metric"],
+            record["value"],
+            record["currency"],
+            tuple(sorted(record["dimensions"].items())),
+            tuple(sorted(record["period"].items())),
+        )
+
+        if identity_key in seen:
+            continue
+
+        seen.add(identity_key)
+        unique_records.append(record)
+
+    return {
+        "status": "success" if unique_records else "no_matching_records",
+        "company": canonical_name,
+        "company_id": company_id,
+        "requested_periods": requested_periods,
+        "retrieved_periods": target_periods,
+        "metrics": metrics,
+        "record_count": len(unique_records),
+        "records": unique_records,
+        "limitations": (
+            []
+            if unique_records
+            else ["No matching structured financial records were found."]
+        ),
+    }

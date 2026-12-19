@@ -8,12 +8,12 @@ from app.analysis.extraction import (
     FinancialDataExtractor,
 )
 from app.analysis.sec_adapter import SECXBRLExtractor
+from app.analysis.pdf_adapter import PDFBalanceSheetExtractor
 
 
 class ExtractorRegistry:
     """
-    Registry that selects financial data extractors
-    based on supported file extensions.
+    Registry selecting financial extractors by file extension.
     """
 
     def __init__(
@@ -26,10 +26,6 @@ class ExtractorRegistry:
             self.register(extractor)
 
     def register(self, extractor: FinancialDataExtractor) -> None:
-        """
-        Register an extractor for its supported extensions.
-        """
-
         for extension in extractor.supported_extensions:
             normalized_extension = extension.lower()
 
@@ -50,9 +46,6 @@ class ExtractorRegistry:
         self,
         file_path: str | Path,
     ) -> FinancialDataExtractor:
-        """
-        Return the appropriate extractor for a file.
-        """
 
         extension = Path(file_path).suffix.lower()
 
@@ -70,9 +63,6 @@ class ExtractorRegistry:
         self,
         request: ExtractionRequest,
     ) -> ExtractionResult:
-        """
-        Select an extractor and execute the extraction request.
-        """
 
         extractor = self.get_extractor(request.file_path)
 
@@ -81,11 +71,13 @@ class ExtractorRegistry:
 
 def create_default_registry() -> ExtractorRegistry:
     """
-    Create the default registry with available extractors.
+    Register the existing SEC XBRL extractor and the new
+    company-specific PDF extraction adapter.
     """
 
     return ExtractorRegistry(
         extractors=[
             SECXBRLExtractor(),
+            PDFBalanceSheetExtractor(),
         ]
     )

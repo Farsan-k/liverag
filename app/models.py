@@ -23,8 +23,8 @@ class Document(Base):
 
     __table_args__ = (
         UniqueConstraint(
-            "content_hash",
-            name="uq_documents_content_hash",
+            "document_key",
+            name="uq_documents_document_key",
         ),
     )
 
@@ -33,6 +33,7 @@ class Document(Base):
     source = Column(String(100), nullable=False)
     content = Column(Text, nullable=False)
     content_hash = Column(String(64), nullable=False)
+    document_key = Column(String(128), nullable=False)
 
 
 class DocumentChunk(Base):
@@ -47,14 +48,19 @@ class DocumentChunk(Base):
     )
 
     id = Column(Integer, primary_key=True, index=True)
+
     document_id = Column(
         Integer,
         ForeignKey("documents.id"),
         nullable=False,
     )
+
     chunk_index = Column(Integer, nullable=False)
     text = Column(Text, nullable=False)
     content_hash = Column(String(64), nullable=True)
+
+    # Original PDF page number; NULL for ordinary text documents.
+    page_number = Column(Integer, nullable=True)
 
 
 class FinancialDocument(Base):
@@ -95,12 +101,26 @@ class FinancialDocument(Base):
         index=True,
     )
 
-    # Extraction tracking
-    extraction_status = Column(
+    # Structured financial metrics extraction status
+    metrics_extraction_status = Column(
         String(30),
         nullable=False,
         default="pending",
         server_default="pending",
+    )
+
+    # Narrative text extraction and Qdrant indexing status
+    narrative_indexing_status = Column(
+        String(30),
+        nullable=False,
+        default="pending",
+        server_default="pending",
+    )
+
+    # Financial statement formula validation report
+    statement_validation_report = Column(
+        JSON,
+        nullable=True,
     )
 
     created_at = Column(

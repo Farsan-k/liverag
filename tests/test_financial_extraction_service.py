@@ -1,5 +1,6 @@
 
 from pathlib import Path
+from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
@@ -14,10 +15,10 @@ from app import crud
 from app.database import Base
 from app.models import Company, FinancialDocument
 from app.storage.local import LocalStorageService
-from decimal import Decimal
+
 
 # ============================================================
-# EXISTING TEST FIXTURE
+# UNIT TEST FIXTURE
 # ============================================================
 
 @pytest.fixture
@@ -31,7 +32,8 @@ def mock_document(monkeypatch):
         "file_hash": "a" * 64,
         "company": "Apple",
         "expected_cik": "0000320193",
-        "extraction_status": "pending",
+        "metrics_extraction_status": "pending",
+        "narrative_indexing_status": "pending",
     }
 
     monkeypatch.setattr(
@@ -44,7 +46,7 @@ def mock_document(monkeypatch):
 
 
 # ============================================================
-# EXISTING UNIT TESTS
+# UNIT TESTS
 # ============================================================
 
 def test_extract_financial_document_success(
@@ -64,7 +66,7 @@ def test_extract_financial_document_success(
 
     monkeypatch.setattr(
         service,
-        "update_financial_document_extraction_status",
+        "update_financial_document_metrics_status",
         lambda document_id, status: status_updates.append(status),
     )
 
@@ -83,8 +85,6 @@ def test_extract_financial_document_success(
         lambda: registry,
     )
 
-    # Mock metric persistence to isolate this unit test
-    # from the actual PostgreSQL database.
     persisted_metrics = []
 
     monkeypatch.setattr(
@@ -100,19 +100,15 @@ def test_extract_financial_document_success(
 
     result = service.extract_financial_document(1)
 
-    # Verify extraction result.
     assert result == expected_result
 
-    # Verify extraction status lifecycle.
     assert status_updates == [
         "processing",
         "completed",
     ]
 
-    # Verify registry execution.
     registry.extract.assert_called_once()
 
-    # Verify metric persistence.
     assert len(persisted_metrics) == 1
     assert persisted_metrics[0]["source_document_id"] == 1
     assert persisted_metrics[0]["metrics"] == []
@@ -146,7 +142,7 @@ def test_extract_rejects_missing_file(
 
     monkeypatch.setattr(
         service,
-        "update_financial_document_extraction_status",
+        "update_financial_document_metrics_status",
         lambda document_id, status: status_updates.append(status),
     )
 
@@ -173,7 +169,7 @@ def test_extraction_failure_updates_status(
 
     monkeypatch.setattr(
         service,
-        "update_financial_document_extraction_status",
+        "update_financial_document_metrics_status",
         lambda document_id, status: status_updates.append(status),
     )
 
@@ -189,7 +185,10 @@ def test_extraction_failure_updates_status(
     with pytest.raises(ValueError, match="Extraction failed"):
         service.extract_financial_document(1)
 
-    assert status_updates == ["processing", "failed"]
+    assert status_updates == [
+        "processing",
+        "failed",
+    ]
 
 
 # ============================================================
@@ -202,16 +201,22 @@ def real_sec_extraction_environment(
     monkeypatch,
 ):
     # Locate the actual Apple SEC filing.
-    source_path = (
+    sec_directory = (
         Path(__file__).resolve().parents[1]
-        / "data"
-        / "raw"
-        / "apple_2026_q3_10q.xml"
+        / "financial_documents"
+        / "sec"
     )
 
-    assert source_path.is_file(), (
-        f"Apple SEC XML fixture not found: {source_path}"
+    matching_files = list(
+        sec_directory.glob("*_apple_2026_q3_10q.xml")
     )
+
+    assert len(matching_files) == 1, (
+        f"Expected exactly one Apple Q3 FY2026 XML file, "
+        f"found {len(matching_files)} in {sec_directory}"
+    )
+
+    source_path = matching_files[0]
 
     # Create isolated real file storage.
     storage = LocalStorageService(
@@ -266,7 +271,8 @@ def real_sec_extraction_environment(
             company="Apple Inc.",
             expected_cik="0000320193",
             company_id=company.id,
-            extraction_status="pending",
+            metrics_extraction_status="pending",
+            narrative_indexing_status="pending",
         )
 
         session.add(document)
@@ -293,7 +299,6 @@ def real_sec_extraction_environment(
 # ============================================================
 # REAL SEC QUARTERLY EXTRACTION END-TO-END TEST
 # ============================================================
-
 
 def test_real_sec_quarterly_extraction_end_to_end(
     real_sec_extraction_environment,
@@ -463,5 +468,29 @@ def test_real_sec_quarterly_extraction_end_to_end(
 
     document = crud.get_financial_document(document_id)
 
-    assert document["extraction_status"] == "completed"
+    assert document["metrics_extraction_status"] == "completed"
+
+     # --------------------------------------------------------
+    # 7. Verify statement validation report persistence.
+    # --------------------------------------------------------
+
+    validation_report = result.metadata["statement_validation"]
+
+    assert validation_report is not None
+
+    assert document["statement_validation_report"] == (
+        validation_report
+    )
+
+    assert validation_report["status"] in {
+        "passed",
+        "failed",
+        "not_evaluated",
+    }
+
+    assert "passed" in validation_report
+    assert "failed" in validation_report
+    assert "skipped" in validation_report
+    assert "checks" in validation_report
+    assert "skipped_checks" in validation_report
 

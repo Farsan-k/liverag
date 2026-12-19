@@ -126,3 +126,55 @@ def profit_margin(
     return (
         profit_value / revenue_value
     ) * Decimal("100")
+
+
+def working_capital(
+    current_assets: NumericInput,
+    current_liabilities: NumericInput,
+) -> Decimal:
+    """Calculate Working Capital = Current Assets - Current Liabilities."""
+    assets = _to_decimal(current_assets, "current_assets")
+    liabilities = _to_decimal(current_liabilities, "current_liabilities")
+
+    if assets < 0:
+        raise ValueError("Current assets cannot be negative.")
+    if liabilities < 0:
+        raise ValueError("Current liabilities cannot be negative.")
+
+    return assets - liabilities
+
+
+def free_cash_flow(
+    operating_cash_flow: NumericInput,
+    capital_expenditure: NumericInput,
+) -> Decimal:
+    """Calculate Free Cash Flow = Operating Cash Flow - Capital Expenditure."""
+    ocf = _to_decimal(operating_cash_flow, "operating_cash_flow")
+    capex = _to_decimal(capital_expenditure, "capital_expenditure")
+
+    if capex < 0:
+        raise ValueError("Capital expenditure cannot be negative.")
+
+    return ocf - capex
+
+
+def cagr(
+    start_value: NumericInput,
+    end_value: NumericInput,
+    periods: int,
+) -> Decimal:
+    """Calculate Compound Annual Growth Rate (%) across N periods."""
+    if isinstance(periods, bool) or not isinstance(periods, int) or periods < 1:
+        raise ValueError("periods must be a positive integer.")
+
+    start = _to_decimal(start_value, "start_value")
+    end = _to_decimal(end_value, "end_value")
+
+    if start <= 0:
+        raise ValueError("Start value must be positive to calculate CAGR.")
+    if end < 0:
+        raise ValueError("End value cannot be negative to calculate CAGR.")
+
+    ratio = float(end / start)
+    rate = (ratio ** (1.0 / periods) - 1.0) * 100.0
+    return Decimal(str(round(rate, 10)))

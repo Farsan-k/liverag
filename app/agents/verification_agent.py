@@ -5,9 +5,24 @@ from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from app.validation import (
+    answer_currency_matches_context,
+    answer_metric_numbers_match_context,
+    answer_numbers_match_context,
+)
+
 
 SUPPORTED_FORMULAS = {
     "Net Profit Margin": "(Net Income / Revenue) × 100",
+    "Gross Profit Margin": "(Gross Profit / Revenue) × 100",
+    "Operating Profit Margin": "(Operating Income / Revenue) × 100",
+    "Current Ratio": "Current Assets / Current Liabilities",
+    "Quick Ratio": "(Current Assets - Inventory) / Current Liabilities",
+    "Debt to Equity Ratio": "Total Debt / Total Equity",
+    "Return on Assets": "(Net Income / Total Assets) × 100",
+    "Return on Equity": "(Net Income / Total Equity) × 100",
+    "Working Capital": "Current Assets - Current Liabilities",
+    "Free Cash Flow": "Operating Cash Flow - Capital Expenditure",
     "Revenue Growth": (
         "((Current Revenue - Previous Revenue) "
         "/ Previous Revenue) × 100"
@@ -75,11 +90,12 @@ def _validate_input_provenance(
 
 def _validate_common_inputs(
     inputs: list[dict[str, Any]],
+    expected_count: int = 2,
 ) -> list[str]:
     errors = []
 
-    if len(inputs) != 2:
-        return ["Exactly two financial inputs are required."]
+    if len(inputs) != expected_count:
+        return [f"Exactly {expected_count} financial inputs are required."]
 
     if not all(isinstance(item, dict) for item in inputs):
         return ["Financial inputs must be dictionaries."]
@@ -105,7 +121,7 @@ def _validate_common_inputs(
         )
 
     units = {
-        str(item.get("unit") or "").strip()
+        str(item.get("unit") or "").strip().casefold().replace("iso4217:", "")
         for item in inputs
     }
 
@@ -123,6 +139,8 @@ def _validate_common_inputs(
 def _validate_same_period(
     first: dict[str, Any],
     second: dict[str, Any],
+    *,
+    require_duration: bool = True,
 ) -> list[str]:
     errors = []
 
@@ -139,7 +157,7 @@ def _validate_same_period(
             "Calculation inputs must belong to the same reporting period."
         )
 
-    if first_period.get("period_type") != "duration":
+    if require_duration and first_period.get("period_type") != "duration":
         errors.append(
             "This calculation requires duration reporting periods."
         )
@@ -221,7 +239,6 @@ def _verify_revenue_growth(
     if not isinstance(inputs, list) or len(inputs) != 2:
         return ["Revenue growth requires two financial inputs."]
 
-    # Analysis Agent serializes current revenue first.
     current, previous = inputs
 
     if not isinstance(current, dict) or not isinstance(previous, dict):
@@ -278,7 +295,6 @@ def _verify_revenue_growth(
                 "Revenue growth requires comparable reporting periods."
             )
 
-        # Determine whether fiscal period metadata is available.
         fiscal_fields = (
             "fiscal_year",
             "fiscal_period",
@@ -301,7 +317,6 @@ def _verify_revenue_growth(
             current_scope = current_period.get("period_scope")
             previous_scope = previous_period.get("period_scope")
 
-            # Validate fiscal years.
             if (
                 not isinstance(current_fy, int)
                 or isinstance(current_fy, bool)
@@ -317,7 +332,6 @@ def _verify_revenue_growth(
                     "Revenue growth requires consecutive fiscal years."
                 )
 
-            # Both inputs must represent the same fiscal quarter or FY.
             if current_fiscal_period != previous_fiscal_period:
                 errors.append(
                     "Revenue growth requires matching fiscal periods."
@@ -349,19 +363,16 @@ def _verify_revenue_growth(
                 )
 
         else:
-            # Backward compatibility for records without fiscal metadata.
             if current_start != previous_end + timedelta(days=1):
                 errors.append(
                     "Revenue growth requires consecutive reporting periods."
                 )
 
-        # Current reporting period must be later.
         if current_end <= previous_end:
             errors.append(
                 "Current revenue must belong to a later reporting period."
             )
 
-        # Validate financial values.
         current_value = _decimal(
             current.get("value"),
             "Current revenue",
@@ -379,7 +390,6 @@ def _verify_revenue_growth(
                 "Previous revenue must be positive to calculate growth."
             )
 
-        # Independently recalculate revenue growth.
         if previous_value > 0 and current_value >= 0:
             expected = (
                 (current_value - previous_value) / previous_value
@@ -402,15 +412,103 @@ def _verify_revenue_growth(
     return errors
 
 
+def _verify_phase4_calculation(
+    metric: str,
+    calculation: dict[str, Any],
+) -> list[str]:
+    """Independently verify Phase 4 ratios, working capital, FCF, and metric growth."""
+    inputs = calculation.get("inputs") or []
+    errors: list[str] = []
+
+    if metric == "Quick Ratio":
+        errors.extend(_validate_common_inputs(inputs, expected_count=3))
+        if errors:
+            return errors
+        errors.extend(_validate_same_period(inputs[0], inputs[1], require_duration=False))
+        errors.extend(_validate_same_period(inputs[0], inputs[2], require_duration=False))
+        try:
+            ca = _decimal(inputs[0].get("value"), "Current Assets")
+            inv = _decimal(inputs[1].get("value"), "Inventory")
+            cl = _decimal(inputs[2].get("value"), "Current Liabilities")
+            if cl <= 0:
+                errors.append("Current liabilities must be positive.")
+            else:
+                expected = (ca - inv) / cl
+                reported = _decimal(calculation.get("value"), "Quick Ratio")
+                if abs(expected - reported) > TOLERANCE:
+                    errors.append("Reported Quick Ratio does not match verified calculation.")
+        except ValueError as exc:
+            errors.append(str(exc))
+        return errors
+
+    errors.extend(_validate_common_inputs(inputs, expected_count=2))
+    if errors:
+        return errors
+
+    first, second = inputs[0], inputs[1]
+    try:
+        v1 = _decimal(first.get("value"), first.get("metric") or "Input 1")
+        v2 = _decimal(second.get("value"), second.get("metric") or "Input 2")
+        reported = _decimal(calculation.get("value"), metric)
+
+        if metric in {"Gross Profit Margin", "Operating Profit Margin"}:
+            errors.extend(_validate_same_period(first, second, require_duration=True))
+            if v2 <= 0:
+                errors.append("Revenue must be positive.")
+            else:
+                expected = (v1 / v2) * Decimal("100")
+                if abs(expected - reported) > TOLERANCE:
+                    errors.append(f"Reported {metric} does not match verified calculation.")
+
+        elif metric in {"Current Ratio", "Debt to Equity Ratio"}:
+            errors.extend(_validate_same_period(first, second, require_duration=False))
+            if v2 <= 0:
+                errors.append("Denominator must be positive.")
+            else:
+                expected = v1 / v2
+                if abs(expected - reported) > TOLERANCE:
+                    errors.append(f"Reported {metric} does not match verified calculation.")
+
+        elif metric in {"Return on Assets", "Return on Equity"}:
+            p1 = first.get("period") or {}
+            p2 = second.get("period") or {}
+            if p1.get("period_type") != "duration" or p2.get("period_type") != "instant":
+                errors.append(f"{metric} requires duration income and instant balance-sheet periods.")
+            elif p1.get("end_date") != p2.get("instant_date"):
+                errors.append(f"{metric} requires matching duration end date and instant balance date.")
+            if v2 <= 0:
+                errors.append("Balance-sheet denominator must be positive.")
+            else:
+                expected = (v1 / v2) * Decimal("100")
+                if abs(expected - reported) > TOLERANCE:
+                    errors.append(f"Reported {metric} does not match verified calculation.")
+
+        elif metric in {"Working Capital", "Free Cash Flow"}:
+            require_dur = metric == "Free Cash Flow"
+            errors.extend(_validate_same_period(first, second, require_duration=require_dur))
+            expected = v1 - v2
+            if abs(expected - reported) > TOLERANCE:
+                errors.append(f"Reported {metric} does not match verified calculation.")
+
+        elif metric.endswith(" Growth"):
+            if v2 == 0:
+                errors.append("Previous value cannot be zero for growth calculation.")
+            else:
+                expected = ((v1 - v2) / abs(v2)) * Decimal("100")
+                if abs(expected - reported) > TOLERANCE:
+                    errors.append(f"Reported {metric} does not match verified calculation.")
+
+    except ValueError as exc:
+        errors.append(str(exc))
+
+    return errors
+
 
 def verify_analysis(
     analysis: dict[str, Any],
 ) -> dict[str, Any]:
     """
     Independently verify Analysis Agent calculations.
-
-    Returns an overall verification status, individual
-    calculation results and verification errors.
     """
 
     if not isinstance(analysis, dict):
@@ -421,7 +519,15 @@ def verify_analysis(
     if not isinstance(calculations, list):
         raise TypeError("analysis.calculations must be a list.")
 
+    # Multi-company comparisons or trend analyses without calculations can still
+    # carry verified comparisons when no calculation errors occurred.
     if not calculations:
+        if analysis.get("comparisons"):
+            return {
+                "verified": True,
+                "errors": [],
+                "calculations": [],
+            }
         return {
             "verified": False,
             "errors": [
@@ -453,31 +559,36 @@ def verify_analysis(
             )
 
         expected_formula = SUPPORTED_FORMULAS.get(metric)
+        is_generic_growth = isinstance(metric, str) and metric.endswith(" Growth") and metric != "Revenue Growth"
 
-        if expected_formula is None:
+        if expected_formula is None and not is_generic_growth:
             errors.append(
                 f"Unsupported calculation metric: {metric}."
             )
-        elif calculation.get("formula") != expected_formula:
+        elif expected_formula is not None and calculation.get("formula") != expected_formula:
             errors.append(
                 "Calculation formula does not match the approved formula."
             )
 
-        if calculation.get("unit") != "%":
-            errors.append(
-                "The calculation result must use percentage units."
-            )
-
-        if expected_formula is not None:
-            if metric == "Net Profit Margin":
-                errors.extend(
-                    _verify_net_profit_margin(calculation)
+        expected_unit = calculation.get("unit")
+        if metric in {
+            "Net Profit Margin", "Gross Profit Margin", "Operating Profit Margin",
+            "Return on Assets", "Return on Equity", "Revenue Growth",
+        } or is_generic_growth:
+            if expected_unit != "%":
+                errors.append(
+                    "The calculation result must use percentage units."
                 )
+        elif metric in {"Current Ratio", "Quick Ratio", "Debt to Equity Ratio"}:
+            if expected_unit != "x":
+                errors.append("The ratio result must use 'x' units.")
 
-            elif metric == "Revenue Growth":
-                errors.extend(
-                    _verify_revenue_growth(calculation)
-                )
+        if metric == "Net Profit Margin":
+            errors.extend(_verify_net_profit_margin(calculation))
+        elif metric == "Revenue Growth":
+            errors.extend(_verify_revenue_growth(calculation))
+        elif expected_formula is not None or is_generic_growth:
+            errors.extend(_verify_phase4_calculation(metric, calculation))
 
         item_verified = len(errors) == 0
 
@@ -502,4 +613,45 @@ def verify_analysis(
         ),
         "errors": overall_errors,
         "calculations": verified_calculations,
+    }
+
+
+def verify_rag_answer(
+    *,
+    question: str,
+    answer: str,
+    context: str,
+    conflicts: list[dict[str, Any]] | None = None,
+    require_metric_numbers: bool = True,
+) -> dict[str, Any]:
+    """
+    Verify a descriptive / RAG-generated answer against retrieved evidence.
+    Checks numeric grounding, metric alignment, currency alignment, and conflicts.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if not answer or not answer.strip():
+        return {
+            "verified": False,
+            "errors": ["Generated answer is empty."],
+            "warnings": [],
+        }
+
+    if not answer_numbers_match_context(answer, context):
+        errors.append("Answer contains numeric values unsupported by retrieved evidence.")
+
+    if require_metric_numbers and not answer_metric_numbers_match_context(question, answer, context):
+        errors.append("Answer metric figures do not match retrieved evidence.")
+
+    if not answer_currency_matches_context(answer, context):
+        errors.append("Answer currency values do not match retrieved evidence.")
+
+    for conflict in conflicts or []:
+        warnings.append(conflict.get("message", "Conflicting evidence detected across sources."))
+
+    return {
+        "verified": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
     }

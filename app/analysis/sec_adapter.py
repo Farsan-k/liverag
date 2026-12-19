@@ -32,6 +32,7 @@ class SECXBRLExtractor:
     source_type = "sec_xbrl"
     supported_extensions = (".html", ".htm", ".xhtml", ".xml")
 
+
     def extract(
         self,
         request: ExtractionRequest,
@@ -51,7 +52,6 @@ class SECXBRLExtractor:
 
         soup = load_sec_report(file_path)
 
-        # Extract filing-level fiscal metadata.
         filing_metadata = extract_filing_metadata(soup)
 
         contexts = extract_contexts(soup)
@@ -75,6 +75,12 @@ class SECXBRLExtractor:
             "period_mismatch": 0,
             "missing_unit": 0,
         }
+
+        # Maps a financial fact's identity to its first extracted metric.
+        seen_facts: dict[tuple, FinancialMetric] = {}
+
+        duplicate_fact_count = 0
+        duplicate_group_count = 0
 
         for fact in enriched_facts:
             context = fact.get("context")
@@ -132,14 +138,65 @@ class SECXBRLExtractor:
                 )
                 continue
 
+            concept = concept.strip()
             metric_name = get_xbrl_metric_label(concept)
 
             dimensions = self._build_dimensions(
                 context.get("dimensions", [])
             )
 
+            # Construct a semantic identity for the financial fact.
+            # Context IDs and fact IDs are deliberately excluded because
+            # repeated Inline XBRL facts can have different IDs.
+            period_identity = (
+                period.period_type,
+                period.start_date,
+                period.end_date,
+                period.instant_date,
+                period.fiscal_year,
+                period.fiscal_period,
+                period.period_scope,
+            )
+
+            dimensions_identity = tuple(
+                sorted(dimensions.items())
+            )
+
+            fact_identity = (
+                concept,
+                value,
+                unit,
+                currency,
+                period_identity,
+                dimensions_identity,
+            )
+
             fact_id = fact.get("fact_id")
             context_ref = fact.get("context_ref")
+
+            # If this financial fact has already been extracted,
+            # preserve its additional source fact IDs instead of
+            # inserting another metric record.
+            existing_metric = seen_facts.get(fact_identity)
+
+            if existing_metric is not None:
+                duplicate_fact_count += 1
+
+                duplicate_ids = (
+                    existing_metric.evidence.metadata.setdefault(
+                        "duplicate_fact_ids",
+                        [],
+                    )
+                )
+
+                if fact_id and fact_id not in duplicate_ids:
+                    duplicate_ids.append(fact_id)
+
+                existing_metric.evidence.metadata[
+                    "duplicate_count"
+                ] = len(duplicate_ids)
+
+                continue
 
             metric = FinancialMetric(
                 company=request.company,
@@ -169,18 +226,35 @@ class SECXBRLExtractor:
                         "unit_measures": unit_measures,
                         "context_ref": context_ref,
                         "filing_metadata": filing_metadata,
+                        "duplicate_fact_ids": (
+                            [fact_id] if fact_id else []
+                        ),
+                        "duplicate_count": 1,
                     },
                 ),
                 dimensions=dimensions,
             )
 
+            seen_facts[fact_identity] = metric
             metrics.append(metric)
+
+        duplicate_group_count = sum(
+            1
+            for metric in metrics
+            if metric.evidence.metadata.get("duplicate_count", 1) > 1
+        )
 
         for reason, count in skipped.items():
             if count:
                 warnings.append(
                     f"Skipped {count} fact(s): {reason.replace('_', ' ')}."
                 )
+
+        if duplicate_fact_count:
+            warnings.append(
+                f"Removed {duplicate_fact_count} duplicate fact(s) "
+                f"across {duplicate_group_count} duplicate group(s)."
+            )
 
         if not metrics:
             warnings.append(
@@ -199,11 +273,15 @@ class SECXBRLExtractor:
                 "source_fact_count": len(facts),
                 "enriched_fact_count": len(enriched_facts),
                 "extracted_metric_count": len(metrics),
+                "duplicate_fact_count": duplicate_fact_count,
+                "duplicate_group_count": duplicate_group_count,
                 "skipped_fact_counts": skipped,
                 "context_count": len(contexts),
                 "unit_count": len(units),
             },
         )
+
+
 
     @staticmethod
     def _build_period(
@@ -250,10 +328,20 @@ class SECXBRLExtractor:
                     context["instant"]
                 )
 
+                fiscal_year, fiscal_period = (
+                    SECXBRLExtractor._classify_instant_period(
+                        instant_date=instant_date,
+                        filing_metadata=filing_metadata,
+                    )
+                )
+
                 return ReportingPeriod(
                     label=instant_date.isoformat(),
                     period_type="instant",
                     instant_date=instant_date,
+                    fiscal_year=fiscal_year,
+                    fiscal_period=fiscal_period,
+                    period_scope="unknown",
                 )
 
             if period_type == "unknown":
@@ -265,6 +353,65 @@ class SECXBRLExtractor:
             return None
 
         return None
+
+
+    @staticmethod
+    def _classify_instant_period(
+        instant_date: date,
+        filing_metadata: dict[str, Any],
+    ) -> tuple[int | None, str | None]:
+        """
+        Associate an instant fact with the filing fiscal period
+        only when its instant date exactly matches the filing
+        reporting date.
+
+        Instant periods retain period_scope="unknown".
+
+        Returns:
+            fiscal_year, fiscal_period
+        """
+
+        fiscal_year_focus = filing_metadata.get(
+            "fiscal_year_focus"
+        )
+
+        fiscal_period_focus = filing_metadata.get(
+            "fiscal_period_focus"
+        )
+
+        document_period_end_date = filing_metadata.get(
+            "document_period_end_date"
+        )
+
+        if (
+            not isinstance(fiscal_year_focus, int)
+            or isinstance(fiscal_year_focus, bool)
+            or fiscal_period_focus not in {
+                "Q1",
+                "Q2",
+                "Q3",
+                "Q4",
+                "FY",
+            }
+            or not document_period_end_date
+        ):
+            return None, None
+
+        try:
+            filing_end_date = date.fromisoformat(
+                document_period_end_date
+            )
+        except (TypeError, ValueError):
+            return None, None
+
+        if instant_date != filing_end_date:
+            return None, None
+
+        if not 1900 <= fiscal_year_focus <= 2200:
+            return None, None
+
+        return fiscal_year_focus, fiscal_period_focus
+
 
     @staticmethod
     def _classify_duration_period(
